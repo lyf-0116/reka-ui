@@ -7,6 +7,14 @@ import { computed, ref, toRefs, watchPostEffect } from 'vue'
 import { Primitive } from '@/Primitive'
 import { createRekaContext, useDirection, useForwardExpose, useTranslations } from '@/shared'
 
+export interface StepperOrderedStep {
+  element: HTMLElement
+  /** The `step` prop value that identifies the item (used for `v-model`). */
+  value: number
+  /** The item's own `disabled` prop, read live so prop updates are observed. */
+  disabled: boolean
+}
+
 export interface StepperRootContext {
   modelValue: Ref<number | undefined>
   changeModelValue: (value: number) => void
@@ -16,6 +24,10 @@ export interface StepperRootContext {
   totalStepperItems: Ref<Set<HTMLElement>>
   stepperItemValues: Map<HTMLElement, () => number>
   stepperItemDisabled: WeakMap<HTMLElement, Ref<boolean>>
+  /** Registered steps sorted by their visual (document) order. */
+  getOrderedSteps: () => StepperOrderedStep[]
+  /** Whether a step value is reachable under the current linear rule. */
+  isStepReachable: (step: number) => boolean
 }
 
 export interface StepperRootProps extends PrimitiveProps {
@@ -61,7 +73,7 @@ const emits = defineEmits<StepperRootEmits>()
 
 defineSlots<{
   default?: (props: {
-    /** Current step */
+    /** Current step value */
     modelValue: number | undefined
     /** Total number of steps */
     totalSteps: number
@@ -74,11 +86,11 @@ defineSlots<{
     /** Whether or not the last step is active */
     isLastStep: boolean
     /** Go to a specific step */
-    goToStep: (step: number) => void
+    goToStep: (step: number) => boolean
     /** Go to the next step */
-    nextStep: () => void
+    nextStep: () => boolean
     /** Go to the previous step */
-    prevStep: () => void
+    prevStep: () => boolean
     /** Whether or not there is a next step */
     hasNext: () => boolean
     /** Whether or not there is a previous step */
@@ -100,18 +112,57 @@ const modelValue = useVModel(props, 'modelValue', emits, {
   passive: (props.modelValue === undefined) as false,
 })
 
-const totalStepperItemsArray = computed(() => Array.from(totalStepperItems.value))
-
-const isFirstStep = computed(() => modelValue.value === 1)
-const isLastStep = computed(() => modelValue.value === totalStepperItemsArray.value.length)
-
 const totalSteps = computed(() => totalStepperItems.value.size)
 const announcement = ref('')
 
+/**
+ * The registered triggers as live entries, sorted by document (visual) order.
+ * Triggers register in mount order, which can differ from their step order or
+ * from DOM order after keyed moves inside nested components.
+ */
+function getOrderedSteps(): StepperOrderedStep[] {
+  const elements = Array.from(totalStepperItems.value)
+  elements.sort((a, b) => a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1)
+  const steps: StepperOrderedStep[] = []
+  for (const element of elements) {
+    const value = stepperItemValues.get(element)?.()
+    if (typeof value !== 'number' || Number.isNaN(value))
+      continue
+    steps.push({
+      element,
+      value,
+      disabled: stepperItemDisabled.get(element)?.value ?? false,
+    })
+  }
+  return steps
+}
+
+// Bumped by the mutation observer when nodes move without the registration Set
+// changing (keyed moves / trigger element replacement); the computed below then
+// re-sorts against the live DOM order.
+const domOrderTick = ref(0)
+
+// Reactive mirror so computeds and effects re-run when registration, step
+// values, disabled props or DOM order change.
+const orderedSteps = computed(() => {
+  void domOrderTick.value
+  return getOrderedSteps()
+})
+// The `step` value is the stable identity bound to `v-model`; ordering by value
+// generalises the historical `modelValue ± 1` lookup so helpers still walk the
+// rendered flow when hardcoded numbers leave gaps after steps are removed
+// (e.g. [1, 3, 4] once the address step 2 is dropped).
+const valueOrderedSteps = computed(() => [...orderedSteps.value].sort((a, b) => a.value - b.value))
+
+// One-based position in the visual order; `0` when the active value is absent.
+const currentPosition = computed(() => orderedSteps.value.findIndex(step => step.value === modelValue.value) + 1)
+
+const isFirstStep = computed(() => orderedSteps.value.length > 0 && currentPosition.value === 1)
+const isLastStep = computed(() => orderedSteps.value.length > 0 && currentPosition.value === orderedSteps.value.length)
+
 function updateAnnouncement() {
-  const orderedItems = [...totalStepperItems.value]
-    .sort((a, b) => a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1)
-  const step = orderedItems.findIndex(item => stepperItemValues.get(item)?.() === modelValue.value) + 1
+  const orderedItems = orderedSteps.value
+  const step = currentPosition.value
   if (!step || props.announce === false) {
     announcement.value = ''
     return
@@ -123,55 +174,119 @@ function updateAnnouncement() {
 
 watchPostEffect(updateAnnouncement)
 
-// Triggers register in mount order, which can differ from their step order.
-function findStepperItem(step: number) {
-  return totalStepperItemsArray.value.find(element => stepperItemValues.get(element)?.() === step)
+// A step block can be removed while it is the active one (e.g. the address
+// step disappears when pickup is selected). Nothing else moves `modelValue`,
+// which would leave the highlight, live region and consumer panel pointing at
+// a step that no longer exists. Re-anchor to the next surviving step in value
+// order (the previous one when the removed step was last) so all surfaces read
+// the same cell. The flag avoids snapping during the initial registration
+// cascade, where triggers mount before their neighbours.
+let currentValueRegistered = false
+function reconcileCurrentStep() {
+  const steps = getOrderedSteps()
+  if (steps.length === 0)
+    return
+  if (steps.some(step => step.value === modelValue.value)) {
+    currentValueRegistered = true
+    return
+  }
+  if (!currentValueRegistered)
+    return
+
+  const byValue = [...steps].sort((a, b) => a.value - b.value)
+  const staleValue = modelValue.value
+  const successor = staleValue === undefined ? undefined : byValue.find(step => step.value > staleValue)
+  const predecessor = staleValue === undefined ? undefined : [...byValue].reverse().find(step => step.value < staleValue)
+  const target = successor ?? predecessor ?? byValue[0]
+  if (target && target.value !== staleValue)
+    modelValue.value = target.value
+}
+watchPostEffect(reconcileCurrentStep)
+
+/**
+ * Linear reachability shared by the item's focusability and the trigger's
+ * press guard: already reached (lower value-order index) steps and the single
+ * next step are allowed. Falls back to the legacy numeric comparison while the
+ * registration set is still empty (SSR and the first client render).
+ */
+function isStepReachable(step: number) {
+  const byValue = valueOrderedSteps.value
+  const currentIndex = byValue.findIndex(item => item.value === modelValue.value)
+  const stepIndex = byValue.findIndex(item => item.value === step)
+  if (currentIndex !== -1 && stepIndex !== -1)
+    return stepIndex <= currentIndex || stepIndex === currentIndex + 1
+  return step <= (modelValue.value ?? 1) || step === (modelValue.value ?? 1) + 1
 }
 
 function goToStep(step: number) {
-  if (step > totalSteps.value)
-    return
+  if (typeof step !== 'number' || Number.isNaN(step) || step < 1)
+    return false
 
-  if (step < 1)
-    return
+  const byValue = valueOrderedSteps.value
+  const targetIndex = byValue.findIndex(item => item.value === step)
+  // A step without a registered trigger cannot be activated; never store a
+  // value that no rendered item owns (the ghost-step desync).
+  if (targetIndex === -1)
+    return false
 
-  // The DOM disabled attribute also reflects the linear limit and may still describe a previous render.
-  const target = findStepperItem(step)
-  if (target && stepperItemDisabled.get(target)?.value)
-    return
+  // Read the item's own disabled state at call time; the rendered `disabled`
+  // attribute also encodes the linear limit and may describe a previous render.
+  const target = byValue[targetIndex]
+  if (target.disabled)
+    return false
 
   if (linear.value) {
-    if (step > (modelValue.value ?? 1) + 1)
-      return
+    const currentIndex = byValue.findIndex(item => item.value === modelValue.value)
+    if (currentIndex === -1 || targetIndex > currentIndex + 1)
+      return false
   }
 
   modelValue.value = step
+  return true
 }
 
 function nextStep() {
-  goToStep((modelValue.value ?? 1) + 1)
+  reconcileCurrentStep()
+  const byValue = valueOrderedSteps.value
+  const currentIndex = byValue.findIndex(item => item.value === modelValue.value)
+  if (currentIndex === -1)
+    return false
+  const next = byValue[currentIndex + 1]
+  return next ? goToStep(next.value) : false
 }
 
 function prevStep() {
-  goToStep((modelValue.value ?? 1) - 1)
+  reconcileCurrentStep()
+  const byValue = valueOrderedSteps.value
+  const currentIndex = byValue.findIndex(item => item.value === modelValue.value)
+  if (currentIndex <= 0)
+    return false
+  const previous = byValue[currentIndex - 1]
+  return goToStep(previous.value)
 }
 
 function hasNext() {
-  return (modelValue.value ?? 1) < totalSteps.value
+  const index = valueOrderedSteps.value.findIndex(item => item.value === modelValue.value)
+  return index >= 0 && index < valueOrderedSteps.value.length - 1
 }
 
 function hasPrev() {
-  return (modelValue.value ?? 1) > 1
+  return valueOrderedSteps.value.findIndex(item => item.value === modelValue.value) > 0
 }
 
-// A step without a registered trigger cannot be navigated to, so it counts as disabled.
-function isStepDisabled(step: number) {
-  const target = findStepperItem(step)
-  return target ? !!stepperItemDisabled.get(target)?.value : true
-}
+const isNextDisabled = computed(() => {
+  const index = valueOrderedSteps.value.findIndex(item => item.value === modelValue.value)
+  if (index === -1)
+    return true
+  return valueOrderedSteps.value[index + 1]?.disabled ?? true
+})
 
-const isNextDisabled = computed(() => isStepDisabled(modelValue.value! + 1))
-const isPrevDisabled = computed(() => isStepDisabled(modelValue.value! - 1))
+const isPrevDisabled = computed(() => {
+  const index = valueOrderedSteps.value.findIndex(item => item.value === modelValue.value)
+  if (index <= 0)
+    return true
+  return valueOrderedSteps.value[index - 1]?.disabled ?? false
+})
 
 provideStepperRootContext({
   modelValue,
@@ -184,6 +299,8 @@ provideStepperRootContext({
   totalStepperItems,
   stepperItemValues,
   stepperItemDisabled,
+  getOrderedSteps,
+  isStepReachable,
 })
 
 defineExpose({
@@ -202,7 +319,13 @@ defineExpose({
 
 const { forwardRef, currentElement } = useForwardExpose()
 // Keyed moves inside nested components do not update the root or registration set.
-useMutationObserver(currentElement, updateAnnouncement, { childList: true, subtree: true })
+// The observer also covers pure DOM reorderings, which leave the Set unchanged.
+function handleDomMutation() {
+  domOrderTick.value++
+  reconcileCurrentStep()
+  updateAnnouncement()
+}
+useMutationObserver(currentElement, handleDomMutation, { childList: true, subtree: true })
 </script>
 
 <template>

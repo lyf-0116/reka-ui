@@ -74,7 +74,7 @@ const isFocusable = computed(() => {
   if (disabled.value)
     return false
   if (rootContext.linear.value)
-    return step.value <= rootContext.modelValue.value! || step.value === rootContext.modelValue.value! + 1
+    return rootContext.isStepReachable(step.value)
 
   return true
 })

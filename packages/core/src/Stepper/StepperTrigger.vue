@@ -56,17 +56,16 @@ function getAriaDescribedby() {
 }
 
 const kbd = useKbd()
-const stepperItems = computed(() => Array.from(rootContext.totalStepperItems.value))
+// Arrow navigation walks the visual (DOM) order, not registration/mount order.
+const stepperItems = computed(() => rootContext.getOrderedSteps().map(item => item.element))
 
 function handleMouseDown(event: MouseEvent) {
   if (itemContext.disabled.value)
     return
   if (rootContext.linear.value) {
-    if (itemContext.step.value <= rootContext.modelValue.value! || itemContext.step.value === rootContext.modelValue.value! + 1) {
-      if (event.ctrlKey === false) {
-        rootContext.changeModelValue(itemContext.step.value)
-        return
-      }
+    if (rootContext.isStepReachable(itemContext.step.value) && event.ctrlKey === false) {
+      rootContext.changeModelValue(itemContext.step.value)
+      return
     }
   }
   else {
